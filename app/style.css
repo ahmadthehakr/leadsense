@@ -53,3 +53,11 @@ dialog[open]{display:block;position:relative;width:min(100%,46rem);max-height:90
 dialog .section-head{margin-bottom:1rem}
 @media(max-width:760px){.layout{display:block}aside{padding:.65rem}.brand{margin:.3rem .65rem .6rem}nav{display:flex;overflow-x:auto}nav button{white-space:nowrap}main{padding:1rem}}
 
+
+dialog::backdrop{background:#0c242abd}
+.contact-options{display:flex;gap:1rem;flex-wrap:wrap}
+.contact-options label{display:flex;align-items:center;gap:.35rem}
+.contact-options input{width:auto}
+.messages{list-style:none;padding:0}
+.messages li{border-top:1px solid var(--border);padding:.6rem 0}
+.messages p{white-space:pre-wrap;overflow-wrap:anywhere;margin:.25rem 0 0}

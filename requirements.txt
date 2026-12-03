@@ -1,0 +1,13 @@
+fastapi==0.165.0
+uvicorn==0.55.0
+psycopg[binary,pool]==3.3.9
+psycopg-pool==3.3.3
+pydantic[email]==2.14.4
+celery[redis]==5.7.0
+argon2-cffi==25.1.0
+httpx==0.29.0
+numpy==2.5.5
+scikit-learn==1.9.1
+seaborn==0.13.2
+Pillow==13.0.0
+tzdata==2026.6

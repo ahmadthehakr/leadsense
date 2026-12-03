@@ -1,0 +1,128 @@
+name: leadsense
+x-runtime-env: &runtime-env
+  APP_ENV: "${APP_ENV:-}"
+  APP_ORIGIN: "${APP_ORIGIN:?required}"
+  CRM_TIME_ZONE: "${CRM_TIME_ZONE:?required}"
+  DATABASE_URL: "${DATABASE_URL:?required}"
+  REDIS_URL: "${REDIS_URL:?required}"
+  CRM_INGEST_TENANT: "${CRM_INGEST_TENANT:-}"
+  CRM_INGEST_KEY: "${CRM_INGEST_KEY:-}"
+  CRM_MODEL_PATH: "${CRM_MODEL_PATH:-}"
+  META_GRAPH_VERSION: "${META_GRAPH_VERSION:-}"
+  META_APP_SECRET: "${META_APP_SECRET:-}"
+  META_VERIFY_TOKEN: "${META_VERIFY_TOKEN:-}"
+  META_PAGE_ID: "${META_PAGE_ID:-}"
+  META_PAGE_TOKEN: "${META_PAGE_TOKEN:-}"
+  META_CAPI_TOKEN: "${META_CAPI_TOKEN:-}"
+  META_CAPI_DATASET_ID: "${META_CAPI_DATASET_ID:-}"
+  LLM_API_KEY: "${LLM_API_KEY:-}"
+  LLM_CHAT_MODEL: "${LLM_CHAT_MODEL:-}"
+  LLM_EMBED_MODEL: "${LLM_EMBED_MODEL:-}"
+  WHATSAPP_ACCESS_TOKEN: "${WHATSAPP_ACCESS_TOKEN:-}"
+  WHATSAPP_PHONE_ID: "${WHATSAPP_PHONE_ID:-}"
+  WHATSAPP_BUSINESS_ID: "${WHATSAPP_BUSINESS_ID:-}"
+  WHATSAPP_TEMPLATE_NAME: "${WHATSAPP_TEMPLATE_NAME:-}"
+  WHATSAPP_TEMPLATE_LANGUAGE: "${WHATSAPP_TEMPLATE_LANGUAGE:-}"
+  TWILIO_ACCOUNT_SID: "${TWILIO_ACCOUNT_SID:-}"
+  TWILIO_AUTH_TOKEN: "${TWILIO_AUTH_TOKEN:-}"
+  TWILIO_FROM: "${TWILIO_FROM:-}"
+  RESEND_API_KEY: "${RESEND_API_KEY:-}"
+  CRM_FROM_EMAIL: "${CRM_FROM_EMAIL:-}"
+x-backend: &backend
+  build:
+    context: .
+    dockerfile: Dockerfile.api
+  restart: unless-stopped
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+    redis:
+      condition: service_healthy
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    networks: [data]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?required}
+      POSTGRES_DB: ${POSTGRES_DB:?required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?required}
+      CRM_DB_ROLE: ${CRM_DB_ROLE:?required}
+      CRM_DB_PASSWORD: ${CRM_DB_PASSWORD:?required}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./ops/postgres-init.sh:/docker-entrypoint-initdb.d/10-leadsense-role.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+  redis:
+    image: redis:7.4-alpine
+    networks: [data]
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: ["redisdata:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    networks: [data]
+    environment:
+      DATABASE_URL: ${MIGRATION_DATABASE_URL:?required}
+      CRM_DB_ROLE: ${CRM_DB_ROLE:?required}
+    command: ["python", "-m", "api.bootstrap", "--migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+  api:
+    <<: *backend
+    networks: [data, service]
+    environment: *runtime-env
+  worker:
+    <<: *backend
+    networks: [data, egress]
+    environment: *runtime-env
+    command: ["celery", "-A", "api.worker:celery", "worker", "--loglevel=INFO", "--concurrency=2"]
+  scheduler:
+    <<: *backend
+    networks: [data]
+    environment:
+      REDIS_URL: ${REDIS_URL:?required}
+    command: ["celery", "-A", "api.worker:celery", "beat", "--loglevel=INFO", "--schedule=/tmp/leadsense-celerybeat"]
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    networks: [service]
+    restart: unless-stopped
+  proxy:
+    image: caddy:2.10-alpine
+    networks: [service, edge]
+    environment:
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:?required}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data
+      - caddyconfig:/config
+    ports: ["80:80", "443:443"]
+    depends_on: [api, web]
+    restart: unless-stopped
+networks:
+  data:
+    internal: true
+  service:
+    internal: true
+  edge:
+  egress:
+volumes:
+  pgdata:
+  redisdata:
+  caddydata:
+  caddyconfig:

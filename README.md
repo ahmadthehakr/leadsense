@@ -33,3 +33,13 @@ Configure infrastructure backups, edge rate limiting, and error monitoring befor
 
 Further CRM improvements include reversible duplicate merges, an assignment and status audit trail, role-scoped exports, and SLA reminders before leads cross 24 or 48 hours.
 
+
+### Direct Meta capture
+
+For direct capture, configure the Meta variables in the example environment file and use the HTTPS callback path `/api/integrations/meta` with the Page leadgen subscription. The service verifies the subscription handshake and raw request signature, restricts the Page ID, retrieves the lead through Graph API, and writes it idempotently. Choose a supported Graph API version for your Meta app. Use one intake route per Page to avoid duplicate capture through both Meta and n8n.
+
+See [Meta's Lead Ads retrieval guide](https://developers.facebook.com/documentation/ads-commerce/marketing-api/guides/lead-ads/retrieving) for permissions and Page access.
+
+### n8n intake workflow
+
+Import `integrations/n8n-intake.json` as a starting workflow. Assign a header credential to each node. The webhook credential is for trusted upstream callers. The outbound header must be `Authorization: Bearer <CRM_INGEST_KEY>`. Change the destination when testing on staging and activate it after verifying both credentials. Keep Google Sheets audit access restricted to authorized staff and configure it separately if required.

@@ -1,0 +1,65 @@
+{
+  "name": "LeadSense normalized intake",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "leadsense-intake",
+        "authentication": "headerAuth",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "da7b8457-6af6-45be-b81d-05e6d5fdbe02",
+      "name": "Accept verified lead",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "da7b8457-6af6-45be-b81d-05e6d5fdbe02"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://leadsense.aecsolutions.pk/api/ingest",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "cb7b6aad-f478-4c74-897f-cbc55b055385",
+      "name": "Send to LeadSense",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        260,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "Accept verified lead": {
+      "main": [
+        [
+          {
+            "node": "Send to LeadSense",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false
+  }
+}

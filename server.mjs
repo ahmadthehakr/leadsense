@@ -1,8 +1,9 @@
 import express from 'express';
 import helmet from 'helmet';
 import { z } from 'zod';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { validMetaSignature, metaLeadIds, fetchMetaLead } from './meta.mjs';
 import { connect, hashPassword, verifyPassword } from './db.mjs';
 import { scoreLead, tiers, duplicates, analytics, responseStats } from './metrics.mjs';
 
@@ -30,10 +31,11 @@ app.disable('x-powered-by');
 app.use(helmet({ contentSecurityPolicy: { directives: { imgSrc: ["'self'", 'blob:'], styleSrc: ["'self'", "'unsafe-inline'"], upgradeInsecureRequests: secure ? [] : null } } }));
 app.use('/api', (req, res, next) => {
   res.set('Cache-Control', 'no-store');
-  if (['GET', 'HEAD'].includes(req.method) || req.path === '/ingest' || req.get('origin') === origin.origin) return next();
+  if (['GET', 'HEAD'].includes(req.method) || ['/ingest', '/integrations/meta'].includes(req.path) || req.get('origin') === origin.origin) return next();
   return fail(res, 403, 'Request origin rejected');
 });
-app.use('/api', express.json({ limit: '96kb' }));
+const parseJson = express.json({ limit: '96kb' });
+app.use('/api', (req, res, next) => req.path === '/integrations/meta' ? next() : parseJson(req, res, next));
 
 const email = z.email().max(254).transform(value => value.toLowerCase());
 const password = z.string().min(16).max(128);
@@ -88,13 +90,62 @@ app.post('/api/ingest', async (req, res) => {
     externalId: z.string().min(1).max(140),
     modelScore: z.number().int().min(0).max(100).optional(),
   }).parse(req.body);
+  const created = await upsertInboundLead(tenantId, externalId, input, new Date(), modelScore);
+  res.status(created ? 201 : 200).json({ created });
+});
+
+async function upsertInboundLead(tenantId, externalId, input, createdAt, modelScore) {
   const data = { ...input, stage: 'new', assignee: '' };
   const scored = scoreLead(data, modelScore);
   const identity = { tenantId, source: input.source, externalId };
-  const result = await leads.updateOne(identity, {
-    $setOnInsert: { ...data, ...scored, ...(modelScore === undefined ? {} : { modelScore }), ...identity, _id: randomUUID(), createdAt: new Date() },
-  }, { upsert: true });
-  res.status(result.upsertedCount ? 201 : 200).json({ created: !!result.upsertedCount });
+  try {
+    const result = await leads.updateOne(identity, {
+      $setOnInsert: { ...data, ...scored, ...(modelScore === undefined ? {} : { modelScore }), ...identity, _id: randomUUID(), createdAt },
+    }, { upsert: true });
+    return !!result.upsertedCount;
+  } catch (error) {
+    if (error.code === 11000 && await leads.findOne(identity, { projection: { _id: 1 } })) return false;
+    throw error;
+  }
+}
+
+const equalSecrets = (a, b) => timingSafeEqual(Buffer.from(digest(a)), Buffer.from(digest(b)));
+const meta = {
+  secret: process.env.META_APP_SECRET, verifyToken: process.env.META_VERIFY_TOKEN, token: process.env.META_PAGE_TOKEN,
+  pageId: process.env.META_PAGE_ID, version: process.env.META_GRAPH_VERSION, tenantId: process.env.CRM_INGEST_TENANT,
+};
+const metaEnabled = Object.values(meta).every(Boolean) && /^v[0-9]+\.[0-9]+$/.test(meta.version);
+
+app.get('/api/integrations/meta', (req, res) => {
+  if (!metaEnabled) return fail(res, 503, 'Integration is disabled');
+  const mode = req.query['hub.mode'];
+  const token = req.query['hub.verify_token'];
+  const challenge = req.query['hub.challenge'];
+  if (mode !== 'subscribe' || typeof token !== 'string' || typeof challenge !== 'string' || !equalSecrets(token, meta.verifyToken)) {
+    return fail(res, 403, 'Verification rejected');
+  }
+  res.type('text/plain').send(challenge);
+});
+
+app.post('/api/integrations/meta', express.raw({ type: 'application/json', limit: '96kb' }), async (req, res) => {
+  if (!metaEnabled) return fail(res, 503, 'Integration is disabled');
+  if (!validMetaSignature(meta.secret, req.body, req.get('x-hub-signature-256'))) return fail(res, 401, 'Invalid webhook signature');
+  let payload;
+  try { payload = JSON.parse(req.body.toString('utf8')); }
+  catch { return fail(res, 400, 'Malformed webhook'); }
+  const ids = metaLeadIds(payload, meta.pageId);
+  if (ids.length > 50) return fail(res, 413, 'Webhook exceeds supported batch size');
+  for (const externalId of ids) {
+    if (await leads.findOne({ tenantId: meta.tenantId, source: 'Meta Lead Ads', externalId }, { projection: { _id: 1 } })) continue;
+    const record = await fetchMetaLead(meta, externalId);
+    const verifiedEmail = email.safeParse(record.email);
+    const validPhone = leadInput.shape.phone.safeParse(record.phone);
+    const input = leadInput.parse({ name: record.name, source: 'Meta Lead Ads',
+      email: verifiedEmail.success ? verifiedEmail.data : '',
+      phone: validPhone.success ? validPhone.data : '' });
+    await upsertInboundLead(meta.tenantId, externalId, input, record.createdAt);
+  }
+  res.sendStatus(200);
 });
 
 app.use('/api', async (req, res, next) => {

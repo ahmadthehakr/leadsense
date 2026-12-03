@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MongoClient } from 'mongodb';
@@ -13,7 +13,12 @@ const origin = 'http://localhost:33817';
 const password = randomBytes(24).toString('hex');
 const env = { ...process.env, APP_ORIGIN: origin, PORT: '33817',
   MONGODB_DB: 'leadsense_verify_' + randomUUID().replaceAll('-', ''),
-  CRM_ADMIN_EMAIL: 'admin@example.test', CRM_ADMIN_PASSWORD: password };
+  CRM_ADMIN_EMAIL: 'admin@example.test', CRM_ADMIN_PASSWORD: password,
+  CRM_INGEST_KEY: randomBytes(24).toString('hex'),
+  META_APP_SECRET: randomBytes(24).toString('hex'),
+  META_VERIFY_TOKEN: randomBytes(24).toString('hex'),
+  META_PAGE_TOKEN: 'unused-test-token', META_PAGE_ID: '42', META_GRAPH_VERSION: 'v25.0',
+};
 const client = new MongoClient(uri);
 let server;
 let cookie = '';
@@ -39,8 +44,11 @@ async function login(email, secret) {
 try {
   const bootstrap = spawn(process.execPath, ['bootstrap.mjs'], { env, stdio: 'inherit' });
   assert.equal((await once(bootstrap, 'exit'))[0], 0);
+  await client.connect();
+  env.CRM_INGEST_TENANT = (await client.db(env.MONGODB_DB).collection('users').findOne({ _id: 'bootstrap-super-admin' })).tenantId;
   server = spawn(process.execPath, ['server.mjs'], { env, stdio: 'inherit' });
-  for (let attempt = 0; attempt < 60; attempt++) {
+  for (let attempt = 0; attempt < 180; attempt++) {
+    if (server.exitCode !== null) throw new Error('CRM server exited: ' + server.exitCode);
     const health = await fetch(origin + '/api/health').catch(() => null);
     if (health?.ok) break;
     await delay(250);
@@ -50,6 +58,25 @@ try {
   cookie = await login(env.CRM_ADMIN_EMAIL, env.CRM_ADMIN_PASSWORD);
   const overview = await (await request('overview', 200)).json();
   assert.equal(overview.total, 0);
+  const query = new URLSearchParams({
+    'hub.mode': 'subscribe', 'hub.verify_token': env.META_VERIFY_TOKEN, 'hub.challenge': '123456',
+  });
+  const verification = await request('integrations/meta?' + query, 200, 'GET', undefined, '');
+  assert.equal(await verification.text(), '123456');
+  const webhookBody = JSON.stringify({ object: 'page', entry: [] });
+  const signature = 'sha256=' + createHmac('sha256', env.META_APP_SECRET).update(webhookBody).digest('hex');
+  const webhook = signature => fetch(origin + '/api/integrations/meta', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': signature }, body: webhookBody,
+  });
+  assert.equal((await webhook('invalid')).status, 401);
+  assert.equal((await webhook(signature)).status, 200);
+  for (const status of [201, 200]) {
+    const ingest = await fetch(origin + '/api/ingest', { method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + env.CRM_INGEST_KEY },
+      body: JSON.stringify({ externalId: 'test-1', source: 'Automation', name: 'Automated intake' }),
+    });
+    assert.equal(ingest.status, status);
+  }
   const staffPassword = randomBytes(24).toString('hex');
   const staffEmail = 'agent@example.test';
   const staff = await (await request('team', 201, 'POST', { name: 'Agent', email: staffEmail, password: staffPassword, role: 'staff' })).json();

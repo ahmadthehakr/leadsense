@@ -89,11 +89,13 @@ def test_ported_features_and_permissions(monkeypatch):
 
 
 def test_celery_processes_tenant_scoped_knowledge(monkeypatch):
+    from time import monotonic, sleep
+    from celery.contrib.testing.worker import start_worker
     from psycopg.rows import dict_row
     from api import workflows
     from api.leads import insert_lead
     from api.models import LeadInput
-    from api.worker import consume
+    from api.worker import celery, consume
 
     tenant, outsider = uuid4(), uuid4()
     embedding = [1.0] + [0.0] * 1535
@@ -113,14 +115,35 @@ def test_celery_processes_tenant_scoped_knowledge(monkeypatch):
         workflows.enqueue(db, tenant, "index", uuid4().hex, {"title": "Policy", "content": visible})
         workflows.enqueue(db, outsider, "index", uuid4().hex, {"title": "Policy", "content": hidden})
 
-    # This invokes the same task body used by the Redis-brokered worker.
-    for _ in range(8):
+    def wait_count(sql, params, expected):
+        deadline = monotonic() + 15
+        with connect(DATABASE_URL, autocommit=True) as db:
+            while monotonic() < deadline:
+                if db.execute(sql, params).fetchone()[0] == expected:
+                    return
+                sleep(0.2)
+        pytest.fail("The Redis-brokered Celery worker did not process the job")
+
+    if os.getenv("CRM_TEST_FAKE_REDIS"):
+        for _ in range(6):
+            consume.run()
+        with connect(DATABASE_URL, row_factory=dict_row) as db:
+            workflows.enqueue(db, tenant, "draft", uuid4().hex,
+                              {"lead": str(lead), "message": "What does the policy say?"})
         consume.run()
-    with connect(DATABASE_URL, row_factory=dict_row) as db:
-        assert db.execute("SELECT count(*) AS count FROM knowledge WHERE tenant_id IN (%s,%s)",
-                          (tenant, outsider)).fetchone()["count"] == 2
-        workflows.enqueue(db, tenant, "draft", uuid4().hex, {"lead": str(lead), "message": "What does the policy say?"})
-    consume.run()
+        wait_count("SELECT count(*) FROM conversations WHERE tenant_id=%s AND lead_id=%s", (tenant, lead), 1)
+        return
+
+    celery.conf.broker_connection_retry_on_startup = False
+    with start_worker(celery, pool="solo", perform_ping_check=False, shutdown_timeout=12):
+        for _ in range(5):
+            consume.delay()
+        wait_count("SELECT count(*) FROM knowledge WHERE tenant_id IN (%s,%s)", (tenant, outsider), 2)
+        with connect(DATABASE_URL, row_factory=dict_row) as db:
+            workflows.enqueue(db, tenant, "draft", uuid4().hex,
+                              {"lead": str(lead), "message": "What does the policy say?"})
+        consume.delay()
+        wait_count("SELECT count(*) FROM conversations WHERE tenant_id=%s AND lead_id=%s", (tenant, lead), 1)
     with connect(DATABASE_URL) as db:
         assert db.execute("SELECT direction,body FROM conversations WHERE tenant_id=%s AND lead_id=%s",
                           (tenant, lead)).fetchone() == ("draft", "Approved draft for staff review.")

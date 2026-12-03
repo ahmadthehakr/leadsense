@@ -4,6 +4,7 @@ import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MongoClient } from 'mongodb';
+import { hashPassword } from '../db.mjs';
 
 const uri = process.env.MONGODB_URI;
 if (!uri || !/^mongodb:\/\/(?:localhost|127\.0\.0\.1):\d+$/.test(uri)) {
@@ -38,6 +39,7 @@ async function login(email, secret) {
   const response = await request('login', 200, 'POST', { email, password: secret }, '');
   const value = response.headers.get('set-cookie');
   assert.match(value, /HttpOnly/i);
+  assert.match(value, /SameSite=Strict/i);
   return value.split(';')[0];
 }
 
@@ -53,8 +55,15 @@ try {
     if (health?.ok) break;
     await delay(250);
   }
-  await request('health', 200);
+  const health = await request('health', 200);
+  assert.equal(health.headers.get('x-content-type-options'), 'nosniff');
+  assert.match(health.headers.get('content-security-policy'), /frame-ancestors 'self'/);
+  assert.equal(health.headers.get('cache-control'), 'no-store');
+  const home = await fetch(origin);
+  assert.equal(home.status, 200);
+  assert.match(await home.text(), /LeadSense CRM/);
   await request('leads', 401);
+  await request('login', 401, 'POST', { email: env.CRM_ADMIN_EMAIL, password: 'wrong password' }, '');
   cookie = await login(env.CRM_ADMIN_EMAIL, env.CRM_ADMIN_PASSWORD);
   const overview = await (await request('overview', 200)).json();
   assert.equal(overview.total, 0);
@@ -85,6 +94,25 @@ try {
   const data = { name: 'Verification lead', email: 'lead@example.test', source: 'Referral', assignee: staff.id };
   const lead = await (await request('leads', 201, 'POST', data)).json();
   await request('leads', 201, 'POST', { ...data, name: 'Second lead' });
+  const forbiddenOrigin = await fetch(origin + '/api/leads', {
+    method: 'POST',
+    headers: { Origin: 'https://other.example', Cookie: cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+  assert.equal(forbiddenOrigin.status, 403);
+  await request('leads', 400, 'POST', { ...data, value: -1 });
+  const outsiderEmail = 'outsider@example.test';
+  const outsiderPassword = randomBytes(24).toString('hex');
+  await client.db(env.MONGODB_DB).collection('users').insertOne({
+    _id: randomUUID(), tenantId: randomUUID(), email: outsiderEmail, name: 'Other workspace',
+    role: 'admin', passwordHash: await hashPassword(outsiderPassword),
+  });
+  const outsiderCookie = await login(outsiderEmail, outsiderPassword);
+  const outsiderLeads = await (await request('leads', 200, 'GET', undefined, outsiderCookie)).json();
+  assert.deepEqual(outsiderLeads.items, []);
+  await request('leads/' + lead.id, 404, 'GET', undefined, outsiderCookie);
+  await request('leads/' + lead.id, 404, 'PUT', { ...data, version: 0 }, outsiderCookie);
+  await request('leads/' + lead.id + '/response', 409, 'POST', undefined, outsiderCookie);
   const groups = await (await request('duplicates', 200)).json();
   assert.equal(groups[0][1].length, 2);
   await request('leads/' + lead.id + '/response', 204, 'POST', undefined, staffCookie);
@@ -93,12 +121,36 @@ try {
   assert.equal(report.response.find(row => row.name === 'Agent').within24, 1);
   await request('leads/' + lead.id, 200, 'PUT', { ...data, version: 0, notes: 'Recorded' });
   await request('leads/' + lead.id, 409, 'PUT', { ...data, version: 0 });
+  const expectedClose = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
+  await request('leads', 201, 'POST', { ...data, name: 'High priority', phone: '+923001234567',
+    expectedClose, value: 200, stage: 'qualified' });
+  await request('leads', 201, 'POST', { ...data, name: 'Won', value: 800, stage: 'won' });
+  for (const period of ['Daily', 'Weekly', 'Monthly', 'Yearly']) {
+    const dashboard = await (await request('overview?period=' + period, 200)).json();
+    assert.equal(dashboard.total, 5);
+    assert.equal(dashboard.attention[0].tier, 'High');
+    assert.equal(dashboard.attention[0].score, 100);
+    const point = dashboard.history.at(-1);
+    assert.equal(point.revenue, 800);
+    assert.equal(point.active, 4);
+    assert.equal(point.conversion, 100);
+    assert.equal(point.pipeline, 200);
+  }
+  const reporting = await (await request('admin', 200)).json();
+  assert.ok(Math.abs(reporting.forecast - 110) < 0.001);
+  assert.equal(Object.fromEntries(reporting.sources).Referral, 4);
+  await request('me/avatar', 415, 'PUT', Buffer.from('invalid'));
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==', 'base64');
   await request('me/avatar', 204, 'PUT', png);
   const image = await request('me/avatar', 200);
   assert.equal(image.headers.get('content-type'), 'image/png');
   await request('logout', 204, 'POST');
   await request('me', 401);
+  const oldSession = await login(env.CRM_ADMIN_EMAIL, env.CRM_ADMIN_PASSWORD);
+  const newPassword = randomBytes(24).toString('hex');
+  await request('me/password', 204, 'PUT', { current: env.CRM_ADMIN_PASSWORD, password: newPassword }, oldSession);
+  await request('me', 401, 'GET', undefined, oldSession);
+  await login(env.CRM_ADMIN_EMAIL, newPassword);
   console.log('CRM smoke check passed.');
 } finally {
   if (server && server.exitCode === null) {
@@ -110,4 +162,5 @@ try {
   await client.db(env.MONGODB_DB).dropDatabase();
   await client.close();
 }
+
 

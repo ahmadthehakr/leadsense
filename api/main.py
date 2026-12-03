@@ -3,7 +3,7 @@ from io import BytesIO
 from secrets import compare_digest
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from PIL import Image, UnidentifiedImageError
@@ -306,7 +306,7 @@ def meta_challenge(request: Request):
     return Response(query.get("hub.challenge", ""), media_type="text/plain")
 
 @app.post("/api/integrations/meta")
-async def meta_callback(request: Request, db: DB):
+async def meta_callback(request: Request, db: DB, background: BackgroundTasks):
     import json
     from starlette.concurrency import run_in_threadpool
     secret, page = env("META_APP_SECRET"), env("META_PAGE_ID")
@@ -329,6 +329,8 @@ async def meta_callback(request: Request, db: DB):
         await run_in_threadpool(enqueue, db, tenant, "meta", lead_id, {"externalId": lead_id})
     for message in messages:
         await run_in_threadpool(enqueue, db, tenant, "whatsapp-inbound", message["providerId"], message)
+    if ids or messages:
+        background.add_task(notify_worker, len(ids) + len(messages))
     return {"accepted": len(ids) + len(messages)}
 
 
@@ -376,3 +378,14 @@ def queue_conversion(lead_id: UUID, db: DB, user: Admin):
     if not job:
         raise HTTPException(409, "Conversion was already queued")
     return {"id": job}
+
+
+def notify_worker(count):
+    from kombu.exceptions import OperationalError
+    from .worker import consume
+    try:
+        for _ in range(min(count, 10)):
+            consume.apply_async(retry=False)
+    except (OperationalError, OSError):
+        # The durable outbox is still drained by the periodic scheduler.
+        return

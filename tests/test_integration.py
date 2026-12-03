@@ -26,6 +26,7 @@ def test_ported_features_and_permissions(monkeypatch):
         for user_id, workspace, email in ((admin_id, tenant, admin_email), (other_id, outsider, outsider_email)):
             db.execute("INSERT INTO users(id,tenant_id,name,email,password_hash,role) VALUES (%s,%s,'Test admin',%s,%s,'admin')",
                        (user_id, workspace, email, hash_password(password)))
+    monkeypatch.setattr("api.main.notify_worker", lambda count: None)
     monkeypatch.setenv("CRM_INGEST_TENANT", str(tenant))
     monkeypatch.setenv("CRM_INGEST_KEY", "test-only-" + uuid4().hex)
     monkeypatch.setenv("META_APP_SECRET", "test-only-" + uuid4().hex)

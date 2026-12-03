@@ -9,7 +9,8 @@ logger = logging.getLogger(__name__)
 celery = Celery("leadsense", broker=REDIS_URL)
 celery.conf.update(
     task_serializer="json", accept_content=["json"], task_ignore_result=True,
-    broker_connection_retry_on_startup=True, task_time_limit=110, worker_prefetch_multiplier=1,
+    broker_connection_retry_on_startup=True, broker_connection_timeout=3,
+    broker_transport_options={"socket_connect_timeout": 3, "socket_timeout": 3}, task_time_limit=110, worker_prefetch_multiplier=1,
     beat_schedule={"process-pending": {"task": "leadsense.consume", "schedule": 5.0},
                    "expire-sessions": {"task": "leadsense.expire", "schedule": 3600.0}},
 )

@@ -1,0 +1,86 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
+import { MongoClient } from 'mongodb';
+
+const uri = process.env.MONGODB_URI;
+if (!uri || !/^mongodb:\/\/(?:localhost|127\.0\.0\.1):\d+$/.test(uri)) {
+  throw new Error('Use a disposable local MongoDB instance for this test.');
+}
+const origin = 'http://localhost:33817';
+const password = randomBytes(24).toString('hex');
+const env = { ...process.env, APP_ORIGIN: origin, PORT: '33817',
+  MONGODB_DB: 'leadsense_verify_' + randomUUID().replaceAll('-', ''),
+  CRM_ADMIN_EMAIL: 'admin@example.test', CRM_ADMIN_PASSWORD: password };
+const client = new MongoClient(uri);
+let server;
+let cookie = '';
+
+async function request(path, status, method = 'GET', body, session = cookie) {
+  const isImage = body instanceof Uint8Array;
+  const response = await fetch(origin + '/api/' + path, {
+    method, headers: { Origin: origin, Cookie: session,
+      ...(body ? { 'Content-Type': isImage ? 'image/png' : 'application/json' } : {}) },
+    body: body ? (isImage ? body : JSON.stringify(body)) : undefined,
+  });
+  assert.equal(response.status, status, path);
+  return response;
+}
+
+async function login(email, secret) {
+  const response = await request('login', 200, 'POST', { email, password: secret }, '');
+  const value = response.headers.get('set-cookie');
+  assert.match(value, /HttpOnly/i);
+  return value.split(';')[0];
+}
+
+try {
+  const bootstrap = spawn(process.execPath, ['bootstrap.mjs'], { env, stdio: 'inherit' });
+  assert.equal((await once(bootstrap, 'exit'))[0], 0);
+  server = spawn(process.execPath, ['server.mjs'], { env, stdio: 'inherit' });
+  for (let attempt = 0; attempt < 60; attempt++) {
+    const health = await fetch(origin + '/api/health').catch(() => null);
+    if (health?.ok) break;
+    await delay(250);
+  }
+  await request('health', 200);
+  await request('leads', 401);
+  cookie = await login(env.CRM_ADMIN_EMAIL, env.CRM_ADMIN_PASSWORD);
+  const overview = await (await request('overview', 200)).json();
+  assert.equal(overview.total, 0);
+  const staffPassword = randomBytes(24).toString('hex');
+  const staffEmail = 'agent@example.test';
+  const staff = await (await request('team', 201, 'POST', { name: 'Agent', email: staffEmail, password: staffPassword, role: 'staff' })).json();
+  const staffCookie = await login(staffEmail, staffPassword);
+  await request('admin', 403, 'GET', undefined, staffCookie);
+  const data = { name: 'Verification lead', email: 'lead@example.test', source: 'Referral', assignee: staff.id };
+  const lead = await (await request('leads', 201, 'POST', data)).json();
+  await request('leads', 201, 'POST', { ...data, name: 'Second lead' });
+  const groups = await (await request('duplicates', 200)).json();
+  assert.equal(groups[0][1].length, 2);
+  await request('leads/' + lead.id + '/response', 204, 'POST', undefined, staffCookie);
+  await request('leads/' + lead.id + '/response', 409, 'POST', undefined, staffCookie);
+  const report = await (await request('admin', 200)).json();
+  assert.equal(report.response.find(row => row.name === 'Agent').within24, 1);
+  await request('leads/' + lead.id, 200, 'PUT', { ...data, version: 0, notes: 'Recorded' });
+  await request('leads/' + lead.id, 409, 'PUT', { ...data, version: 0 });
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==', 'base64');
+  await request('me/avatar', 204, 'PUT', png);
+  const image = await request('me/avatar', 200);
+  assert.equal(image.headers.get('content-type'), 'image/png');
+  await request('logout', 204, 'POST');
+  await request('me', 401);
+  console.log('CRM smoke check passed.');
+} finally {
+  if (server && server.exitCode === null) {
+    const exited = once(server, 'exit');
+    server.kill();
+    await exited;
+  }
+  await client.connect();
+  await client.db(env.MONGODB_DB).dropDatabase();
+  await client.close();
+}
+
